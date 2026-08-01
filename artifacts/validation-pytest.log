@@ -1,0 +1,18 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.9.20, pytest-7.4.4, pluggy-1.0.0
+rootdir: /Users/parksejun/Documents/MAC_Grid_2D_CFD
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-3.5.0
+collected 29 items
+
+tests/test_advection.py .....                                            [ 17%]
+tests/test_boundaries.py ..                                              [ 24%]
+tests/test_grid.py ...                                                   [ 34%]
+tests/test_interaction.py ....                                           [ 48%]
+tests/test_operators_projection.py ......                                [ 68%]
+tests/test_render.py .                                                   [ 72%]
+tests/test_sampling.py ....                                              [ 86%]
+tests/test_simulation_smoke.py ....                                      [100%]
+
+============================== 29 passed in 3.30s ==============================
