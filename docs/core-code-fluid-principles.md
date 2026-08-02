@@ -10,21 +10,38 @@
 
 ```python
 def step(
-    state: FluidState,
-    config: SimConfig,
-    dt: float,
-    mouse_input: MouseInput | None = None,
+    state: FluidState,  # 현재 압력/속도/염료 배열 묶음
+    config: SimConfig,  # 격자 크기, 밀도, 시간 간격, 마우스 세기 같은 설정값
+    dt: float,  # 이번 프레임에서 전진할 물리 시간
+    mouse_input: MouseInput | None = None,  # 마우스 힘/염료 입력. 없으면 외력 없이 진행
 ) -> dict[str, float]:
+    # 마우스를 누른 동안만 주변 속도장에 외력을 넣는다.
     if mouse_input is not None and mouse_input.pressed:
         apply_mouse_force(...)
+
+    # 외력 이후 벽을 통과하는 속도를 0으로 고정한다.
     apply_boundaries(state, config)
+
+    # 속도장이 자기 자신을 따라 이동하는 velocity advection 단계다.
     advect_velocity(state, config, dt)
+
+    # 이류 후에도 경계가 흔들릴 수 있으므로 다시 벽 조건을 맞춘다.
     apply_boundaries(state, config)
+
+    # 압력 투영 전 현재 속도장의 발산을 계산한다.
     state.divergence[:, :] = compute_divergence(state.u, state.v, config)
+
+    # 압력 Poisson 방정식을 풀고 압력 구배로 속도를 보정한다.
     before, after = project(state, config, dt)
+
+    # 보정된 비압축성 속도장으로 염료를 이동시킨다.
     advect_dye(state, config, dt)
+
+    # 마우스를 누르고 있으면 현재 위치에 새 염료를 추가한다.
     if mouse_input is not None and mouse_input.pressed:
         inject_mouse_dye(...)
+
+    # 오래된 염료가 무한히 쌓이지 않도록 지수 감쇠를 적용한다.
     state.dye *= float(np.exp(-config.dye_decay * dt))
 ```
 
@@ -62,10 +79,19 @@ div u = 0
 핵심 배열:
 
 ```python
+# pressure[j, i]: 셀 중심 압력. 속도장을 비압축성으로 보정하기 위한 값이다.
 pressure = np.zeros((config.ny, config.nx), dtype=np.float64)
+
+# divergence[j, i]: 셀 중심 발산. 0이면 유입량과 유출량이 같다.
 divergence = np.zeros_like(pressure)
+
+# dye[j, i, rgb]: 셀 중심 RGB 염료 농도. 유동을 눈으로 보기 위한 passive scalar다.
 dye = np.zeros((config.ny, config.nx, 3), dtype=np.float64)
+
+# u[j, i]: x 방향 속도. 세로 면에 저장되므로 x 방향 크기가 nx+1이다.
 u = np.zeros((config.ny, config.nx + 1), dtype=np.float64)
+
+# v[j, i]: y 방향 속도. 가로 면에 저장되므로 y 방향 크기가 ny+1이다.
 v = np.zeros((config.ny + 1, config.nx), dtype=np.float64)
 ```
 
@@ -83,12 +109,15 @@ v[j, i]                   : y 방향 면 속도
 
 ```python
 def cell_center_xy(config: SimConfig, i: int, j: int) -> tuple[float, float]:
+    # 압력/염료/발산은 셀 중심에 있으므로 x,y 모두 반 셀만큼 이동한다.
     return (i + 0.5) * config.dx, (j + 0.5) * config.dy
 
 def u_face_center_xy(config: SimConfig, i: int, j: int) -> tuple[float, float]:
+    # u는 세로 면에 있으므로 x는 셀 경계 i*dx, y는 셀 중간 (j+0.5)dy다.
     return i * config.dx, (j + 0.5) * config.dy
 
 def v_face_center_xy(config: SimConfig, i: int, j: int) -> tuple[float, float]:
+    # v는 가로 면에 있으므로 x는 셀 중간 (i+0.5)dx, y는 셀 경계 j*dy다.
     return (i + 0.5) * config.dx, j * config.dy
 ```
 
@@ -102,8 +131,11 @@ def v_face_center_xy(config: SimConfig, i: int, j: int) -> tuple[float, float]:
 
 ```python
 def apply_boundaries(...):
+    # 왼쪽/오른쪽 벽에서 법선 방향은 x 방향이므로 u를 0으로 둔다.
     u_arr[:, 0] = 0.0
     u_arr[:, -1] = 0.0
+
+    # 아래/위 벽에서 법선 방향은 y 방향이므로 v를 0으로 둔다.
     v_arr[0, :] = 0.0
     v_arr[-1, :] = 0.0
 ```
@@ -135,19 +167,30 @@ def apply_boundaries(...):
 
 ```python
 def bilinear_sample_grid(field: np.ndarray, gx: float, gy: float) -> np.ndarray:
+    # field는 [j, i] 순서다. ny는 y 방향 크기, nx는 x 방향 크기다.
     ny, nx = field.shape[:2]
+
+    # 보간 위치가 배열 밖으로 나가면 가장자리로 제한한다.
     gx = float(np.clip(gx, 0.0, max(nx - 1.0, 0.0)))
     gy = float(np.clip(gy, 0.0, max(ny - 1.0, 0.0)))
+
+    # i0/j0는 기준 격자점, i1/j1는 오른쪽/위 이웃 격자점이다.
     i0 = int(np.floor(gx))
     j0 = int(np.floor(gy))
     i1 = min(i0 + 1, nx - 1)
     j1 = min(j0 + 1, ny - 1)
+
+    # tx/ty는 기준 격자점에서 얼마나 떨어져 있는지 나타내는 0~1 비율이다.
     tx = gx - i0
     ty = gy - j0
+
+    # NumPy 배열은 [j, i]로 접근하므로 y 인덱스가 먼저 온다.
     a = field[j0, i0]
     b = field[j0, i1]
     c = field[j1, i0]
     d = field[j1, i1]
+
+    # 네 이웃 값을 거리 기반 가중 평균한다.
     return (
         (1.0 - tx) * (1.0 - ty) * a
         + tx * (1.0 - ty) * b
@@ -162,14 +205,17 @@ Semi-Lagrangian 이류는 격자점이 아닌 임의의 물리 좌표에서 이�
 
 ```python
 def sample_scalar(field, x, y, config):
+    # 셀 중심 scalar는 x=(i+0.5)dx, y=(j+0.5)dy라서 배열 좌표 변환 때 0.5를 뺀다.
     gx = x / config.dx - 0.5
     gy = y / config.dy - 0.5
 
 def sample_u(u, x, y, config):
+    # u는 x=i*dx, y=(j+0.5)dy라서 x에는 0.5 오프셋이 없다.
     gx = x / config.dx
     gy = y / config.dy - 0.5
 
 def sample_v(v, x, y, config):
+    # v는 x=(i+0.5)dx, y=j*dy라서 y에는 0.5 오프셋이 없다.
     gx = x / config.dx - 0.5
     gy = y / config.dy
 ```
@@ -192,6 +238,7 @@ v face:         x=(i+0.5)dx,  y=j dy
 
 ```python
 def compute_divergence(u: np.ndarray, v: np.ndarray, config: SimConfig) -> np.ndarray:
+    # 오른쪽 u 면 - 왼쪽 u 면이 du/dx, 위쪽 v 면 - 아래쪽 v 면이 dv/dy다.
     return (u[:, 1:] - u[:, :-1]) / config.dx + (v[1:, :] - v[:-1, :]) / config.dy
 ```
 
@@ -231,10 +278,14 @@ def solve_pressure_jacobi(
     dt: float,
     iterations: int | None = None,
 ) -> None:
+    # rhs는 laplacian(p) = rho/dt * divergence의 우변이다.
     rhs = config.rho / dt * divergence
+
+    # 정사각형 격자에서 h는 dx=dy를 뜻하며, h2는 h^2이다.
     h2 = config.h * config.h
 
     for _ in range(count):
+        # 내부 셀의 새 압력은 네 이웃 압력 평균에서 발산 우변을 반영한 값이다.
         p_new[1:-1, 1:-1] = 0.25 * (
             p_old[1:-1, 2:]
             + p_old[1:-1, :-2]
@@ -242,10 +293,17 @@ def solve_pressure_jacobi(
             + p_old[:-2, 1:-1]
             - h2 * rhs[1:-1, 1:-1]
         )
+
+        # 경계에서는 dp/dn=0이 되도록 내부 이웃 압력을 복사한다.
         _apply_pressure_neumann(p_new)
+
+        # 배열 복사 대신 참조 교환으로 다음 반복을 준비한다.
         p_old, p_new = p_new, p_old
 
+    # 최종 압력장을 호출자가 넘긴 pressure 배열에 저장한다.
     pressure[:, :] = p_old
+
+    # 압력은 상수만큼 불확정하므로 평균을 0으로 맞춘다.
     pressure -= float(np.mean(pressure))
 ```
 
@@ -287,8 +345,11 @@ p[i,j] = 1/4 * (
 `_apply_pressure_neumann()`은 압력의 법선 방향 미분이 0이 되도록 경계값을 복사한다.
 
 ```python
+# 왼쪽/오른쪽 경계 압력은 내부 이웃과 같게 만들어 x 방향 압력 기울기를 0으로 둔다.
 p[:, 0] = p[:, 1]
 p[:, -1] = p[:, -2]
+
+# 아래/위 경계 압력은 내부 이웃과 같게 만들어 y 방향 압력 기울기를 0으로 둔다.
 p[0, :] = p[1, :]
 p[-1, :] = p[-2, :]
 ```
@@ -317,7 +378,10 @@ def subtract_pressure_gradient(
     config: SimConfig,
     dt: float,
 ) -> None:
+    # 내부 u 면에서 오른쪽 셀 압력 - 왼쪽 셀 압력으로 dp/dx를 계산하고 속도에서 뺀다.
     u[:, 1:-1] -= dt / config.rho * (pressure[:, 1:] - pressure[:, :-1]) / config.dx
+
+    # 내부 v 면에서 위쪽 셀 압력 - 아래쪽 셀 압력으로 dp/dy를 계산하고 속도에서 뺀다.
     v[1:-1, :] -= dt / config.rho * (pressure[1:, :] - pressure[:-1, :]) / config.dy
 ```
 
@@ -337,12 +401,23 @@ v[j, i] -= dt/rho * (p[j, i] - p[j-1, i]) / dy
 
 ```python
 def project(state: FluidState, config: SimConfig, dt: float) -> tuple[float, float]:
+    # 압력 투영에 들어가기 전에 닫힌 벽 조건을 만족시킨다.
     apply_boundaries(state, config)
+
+    # 현재 속도장의 발산을 계산하고, 투영 전 최대 발산을 기록한다.
     state.divergence[:, :] = compute_divergence(state.u, state.v, config)
     before = float(np.max(np.abs(state.divergence)))
+
+    # 발산을 줄이는 압력장을 Jacobi 반복으로 구한다.
     solve_pressure_jacobi(state.pressure, state.divergence, config, dt)
+
+    # 압력 구배를 속도에서 빼 비압축성 속도장으로 보정한다.
     subtract_pressure_gradient(state.u, state.v, state.pressure, config, dt)
+
+    # 보정 이후 경계 속도를 다시 고정한다.
     apply_boundaries(state, config)
+
+    # 투영 후 최대 발산을 계산해 보정 효과를 확인한다.
     state.divergence[:, :] = compute_divergence(state.u, state.v, config)
     after = float(np.max(np.abs(state.divergence)))
     return before, after
@@ -358,22 +433,37 @@ def project(state: FluidState, config: SimConfig, dt: float) -> tuple[float, flo
 
 ```python
 def advect_velocity(state: FluidState, config: SimConfig, dt: float) -> None:
+    # 이전 시간 속도장을 복사해, 새 값 계산 중 원본이 바뀌지 않게 한다.
     old_u = state.u.copy()
     old_v = state.v.copy()
+
+    # u 성분은 세로 면 중심에서 정의되므로 모든 u 면을 순회한다.
     for j in range(config.ny):
         for i in range(config.nx + 1):
             x, y = u_face_center_xy(config, i, j)
+
+            # 현재 u 면 위치의 전체 속도 벡터로 이전 위치를 역추적한다.
             velocity = sample_velocity(old_u, old_v, x, y, config)
             prev_x, prev_y = _clamp_world(config, x - dt * velocity[0], y - dt * velocity[1])
+
+            # 이전 위치의 u 성분을 보간해 현재 u 면의 새 값으로 가져온다.
             state.u_next[j, i] = sample_u(old_u, prev_x, prev_y, config)
+
+    # v 성분은 가로 면 중심에서 정의되므로 모든 v 면을 순회한다.
     for j in range(config.ny + 1):
         for i in range(config.nx):
             x, y = v_face_center_xy(config, i, j)
             velocity = sample_velocity(old_u, old_v, x, y, config)
             prev_x, prev_y = _clamp_world(config, x - dt * velocity[0], y - dt * velocity[1])
+
+            # 이전 위치의 v 성분을 보간해 현재 v 면의 새 값으로 가져온다.
             state.v_next[j, i] = sample_v(old_v, prev_x, prev_y, config)
+
+    # next 버퍼에 계산한 새 속도장을 현재 속도장으로 교체한다.
     state.u[:, :] = state.u_next
     state.v[:, :] = state.v_next
+
+    # 이류 보간 후 벽을 통과하는 속도가 생길 수 있으므로 경계조건을 재적용한다.
     apply_boundaries(state, config)
 ```
 
@@ -410,15 +500,22 @@ u_new(x) = u_old(x_prev)
 
 ```python
 def advect_dye(state: FluidState, config: SimConfig, dt: float) -> None:
+    # 염료와 속도 모두 이전 시간 값을 복사해 읽기 전용 원본으로 사용한다.
     old_dye = state.dye.copy()
     old_u = state.u.copy()
     old_v = state.v.copy()
+
+    # 염료는 셀 중심에 있으므로 모든 셀 중심에서 역추적한다.
     for j in range(config.ny):
         for i in range(config.nx):
             x, y = cell_center_xy(config, i, j)
             velocity = sample_velocity(old_u, old_v, x, y, config)
             prev_x, prev_y = _clamp_world(config, x - dt * velocity[0], y - dt * velocity[1])
+
+            # 이전 위치의 염료 농도를 현재 셀의 새 농도로 가져온다.
             state.dye_next[j, i] = sample_scalar(old_dye, prev_x, prev_y, config)
+
+    # 염료 농도는 물리적으로 음수가 될 수 없으므로 0 이상으로 제한한다.
     state.dye[:, :] = np.maximum(state.dye_next, 0.0)
 ```
 
@@ -436,6 +533,7 @@ dC/dt + u . grad C = 0
 
 ```python
 state.dye[:, :] = np.maximum(state.dye_next, 0.0)
+# dye_next에 계산된 새 농도를 현재 dye로 옮기되, 음수는 0으로 잘라낸다.
 ```
 
 보간과 수치 오차로 음수 색 값이 생기지 않도록 막는다.
@@ -448,29 +546,39 @@ state.dye[:, :] = np.maximum(state.dye_next, 0.0)
 
 ```python
 def apply_mouse_force(
-    state: FluidState,
-    config: SimConfig,
-    mouse_pos: np.ndarray,
-    mouse_velocity: np.ndarray,
-    radius: float,
-    strength: float,
-    dt: float,
+    state: FluidState,        # 수정할 유체 상태
+    config: SimConfig,        # 격자와 제한 설정
+    mouse_pos: np.ndarray,    # 마우스 위치 [x, y]
+    mouse_velocity: np.ndarray,  # 마우스 속도 [vx, vy]
+    radius: float,            # 힘이 퍼지는 반경
+    strength: float,          # 힘의 세기
+    dt: float,                # 시간 간격
 ) -> None:
     pos = np.asarray(mouse_pos, dtype=np.float64)
+
+    # 너무 큰 마우스 속도는 제한해 비정상적인 외력 폭발을 막는다.
     velocity = _clamped_mouse_velocity(config, mouse_velocity)
+
+    # 3*radius 밖의 가우시안 영향은 매우 작으므로 계산하지 않는다.
     cutoff_sq = (3.0 * radius) ** 2
+
+    # u 면에는 x 방향 힘만 더한다.
     for j in range(config.ny):
         for i in range(config.nx + 1):
             x, y = u_face_center_xy(config, i, j)
             dist_sq = (x - pos[0]) ** 2 + (y - pos[1]) ** 2
             if dist_sq <= cutoff_sq:
                 state.u[j, i] += strength * velocity[0] * _weight(dist_sq, radius) * dt
+
+    # v 면에는 y 방향 힘만 더한다.
     for j in range(config.ny + 1):
         for i in range(config.nx):
             x, y = v_face_center_xy(config, i, j)
             dist_sq = (x - pos[0]) ** 2 + (y - pos[1]) ** 2
             if dist_sq <= cutoff_sq:
                 state.v[j, i] += strength * velocity[1] * _weight(dist_sq, radius) * dt
+
+    # 외력 이후 벽을 통과하는 속도가 남지 않도록 경계조건을 적용한다.
     apply_boundaries(state, config)
 ```
 
@@ -485,6 +593,7 @@ u_new = u_old + dt * f
 
 ```python
 def _weight(distance_sq: float, radius: float) -> float:
+    # distance_sq가 커질수록 0에 가까워지는 가우시안 감쇠 함수다.
     return float(np.exp(-distance_sq / (2.0 * radius * radius)))
 ```
 
@@ -500,27 +609,35 @@ def _weight(distance_sq: float, radius: float) -> float:
 
 ```python
 def inject_mouse_dye(
-    state: FluidState,
-    config: SimConfig,
-    mouse_pos: np.ndarray,
-    color: np.ndarray,
-    radius: float,
-    rate: float,
-    dt: float,
+    state: FluidState,      # 염료장을 수정할 유체 상태
+    config: SimConfig,      # 격자와 염료 상한 설정
+    mouse_pos: np.ndarray,  # 마우스 위치 [x, y]
+    color: np.ndarray,      # 주입할 RGB 색상 [r, g, b]
+    radius: float,          # 염료가 퍼지는 반경
+    rate: float,            # 단위 시간당 주입량
+    dt: float,              # 시간 간격
 ) -> None:
     pos = np.asarray(mouse_pos, dtype=np.float64)
     rgb = np.asarray(color, dtype=np.float64)
+
+    # 3*radius 밖의 셀은 영향이 작아 순회하지 않는다.
     cutoff_sq = (3.0 * radius) ** 2
+
+    # 염료는 셀 중심 scalar라서 물리 좌표를 셀 중심 배열 좌표로 바꿀 때 0.5를 뺀다.
     i_min = max(0, int(np.floor((pos[0] - 3.0 * radius) / config.dx - 0.5)))
     i_max = min(config.nx - 1, int(np.ceil((pos[0] + 3.0 * radius) / config.dx - 0.5)))
     j_min = max(0, int(np.floor((pos[1] - 3.0 * radius) / config.dy - 0.5)))
     j_max = min(config.ny - 1, int(np.ceil((pos[1] + 3.0 * radius) / config.dy - 0.5)))
+
+    # 좁힌 인덱스 범위 안에서 실제 반경 안에 있는 셀에만 염료를 더한다.
     for j in range(j_min, j_max + 1):
         for i in range(i_min, i_max + 1):
             x, y = cell_center_xy(config, i, j)
             dist_sq = (x - pos[0]) ** 2 + (y - pos[1]) ** 2
             if dist_sq <= cutoff_sq:
                 state.dye[j, i] += rate * rgb * _weight(dist_sq, radius) * dt
+
+    # 농도 값을 0~max_dye_value로 제한해 렌더링 포화와 수치 폭주를 막는다.
     np.clip(state.dye, 0.0, config.max_dye_value, out=state.dye)
 ```
 
@@ -542,9 +659,14 @@ dC/dt + u . grad C = S
 
 ```python
 def render_dye(dye: np.ndarray, exposure: float = 1.5) -> np.ndarray:
+    # 음수 농도는 제거하고, 큰 농도는 tone mapping으로 부드럽게 압축한다.
     image = 1.0 - np.exp(-exposure * np.maximum(dye, 0.0))
     image = np.clip(image, 0.0, 1.0)
+
+    # 시뮬레이션은 y-up, 이미지는 top-row-first이므로 위아래를 뒤집는다.
     image = np.flipud(image)
+
+    # 화면/PNG에 바로 쓸 수 있는 0~255 uint8 RGB 배열로 변환한다.
     return (image * 255.0 + 0.5).astype(np.uint8)
 ```
 
