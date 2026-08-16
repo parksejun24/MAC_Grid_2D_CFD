@@ -4,17 +4,17 @@ import numpy as np
 
 from .boundaries import apply_boundaries
 from .config import SimConfig
-from .grid import cell_center_xy, u_face_center_xy, v_face_center_xy
-from .sampling import sample_scalar, sample_u, sample_v, sample_velocity
+from .sampling import sample_scalar_many, sample_u_many, sample_v_many, sample_velocity_many
 from .state import FluidState
 
 
-def _clamp_world(config: SimConfig, x: float, y: float) -> tuple[float, float]:
-    """역추적한 위치가 시뮬레이션 영역 밖으로 나가지 않게 제한한다."""
-    return (
-        float(np.clip(x, 0.0, config.width)),
-        float(np.clip(y, 0.0, config.height)),
-    )
+def _clamp_world_positions(values: np.ndarray, upper: float) -> np.ndarray:
+    """역추적한 물리 좌표가 시뮬레이션 영역 밖으로 나가지 않게 제한한다.
+
+    이 프로젝트는 우선 비압축성 MAC solver 검증을 목표로 하므로, 벽에서 튕기는
+    시각 효과보다 닫힌 용기의 no-penetration 조건을 일관되게 유지한다.
+    """
+    return np.clip(values, 0.0, upper)
 
 
 def advect_dye(state: FluidState, config: SimConfig, dt: float) -> None:
@@ -28,15 +28,19 @@ def advect_dye(state: FluidState, config: SimConfig, dt: float) -> None:
     old_dye = state.dye.copy()
     old_u = state.u.copy()
     old_v = state.v.copy()
-    for j in range(config.ny):
-        for i in range(config.nx):
-            # 염료는 셀 중심에 있으므로 현재 셀 중심의 물리 좌표에서 계산한다.
-            x, y = cell_center_xy(config, i, j)
-            velocity = sample_velocity(old_u, old_v, x, y, config)
 
-            # 현재 위치로 도착한 유체 입자가 이전 시각에 있었을 위치를 찾는다.
-            prev_x, prev_y = _clamp_world(config, x - dt * velocity[0], y - dt * velocity[1])
-            state.dye_next[j, i] = sample_scalar(old_dye, prev_x, prev_y, config)
+    # 염료는 셀 중심에 있으므로 모든 셀 중심의 물리 좌표장을 만든다.
+    xs = (np.arange(config.nx, dtype=np.float64) + 0.5) * config.dx
+    ys = (np.arange(config.ny, dtype=np.float64) + 0.5) * config.dy
+    x, y = np.meshgrid(xs, ys)
+
+    # 각 현재 셀 중심에서 속도장을 샘플링한다.
+    velocity_u, velocity_v = sample_velocity_many(old_u, old_v, x, y, config)
+
+    # 현재 위치로 도착한 유체 입자가 이전 시각에 있었을 위치장을 한 번에 찾는다.
+    prev_x = _clamp_world_positions(x - dt * velocity_u, config.width)
+    prev_y = _clamp_world_positions(y - dt * velocity_v, config.height)
+    state.dye_next[:, :] = sample_scalar_many(old_dye, prev_x, prev_y, config)
 
     # 음수 염료 농도는 물리적으로 의미가 없으므로 0 이상으로 제한한다.
     state.dye[:, :] = np.maximum(state.dye_next, 0.0)
@@ -52,20 +56,22 @@ def advect_velocity(state: FluidState, config: SimConfig, dt: float) -> None:
     old_v = state.v.copy()
 
     # u 성분은 세로 면 중심에서 정의된다. 각 u 면마다 이전 위치의 u 값을 가져온다.
-    for j in range(config.ny):
-        for i in range(config.nx + 1):
-            x, y = u_face_center_xy(config, i, j)
-            velocity = sample_velocity(old_u, old_v, x, y, config)
-            prev_x, prev_y = _clamp_world(config, x - dt * velocity[0], y - dt * velocity[1])
-            state.u_next[j, i] = sample_u(old_u, prev_x, prev_y, config)
+    u_xs = np.arange(config.nx + 1, dtype=np.float64) * config.dx
+    u_ys = (np.arange(config.ny, dtype=np.float64) + 0.5) * config.dy
+    u_x, u_y = np.meshgrid(u_xs, u_ys)
+    u_velocity, v_velocity = sample_velocity_many(old_u, old_v, u_x, u_y, config)
+    u_prev_x = _clamp_world_positions(u_x - dt * u_velocity, config.width)
+    u_prev_y = _clamp_world_positions(u_y - dt * v_velocity, config.height)
+    state.u_next[:, :] = sample_u_many(old_u, u_prev_x, u_prev_y, config)
 
     # v 성분은 가로 면 중심에서 정의된다. 각 v 면마다 이전 위치의 v 값을 가져온다.
-    for j in range(config.ny + 1):
-        for i in range(config.nx):
-            x, y = v_face_center_xy(config, i, j)
-            velocity = sample_velocity(old_u, old_v, x, y, config)
-            prev_x, prev_y = _clamp_world(config, x - dt * velocity[0], y - dt * velocity[1])
-            state.v_next[j, i] = sample_v(old_v, prev_x, prev_y, config)
+    v_xs = (np.arange(config.nx, dtype=np.float64) + 0.5) * config.dx
+    v_ys = np.arange(config.ny + 1, dtype=np.float64) * config.dy
+    v_x, v_y = np.meshgrid(v_xs, v_ys)
+    u_velocity, v_velocity = sample_velocity_many(old_u, old_v, v_x, v_y, config)
+    v_prev_x = _clamp_world_positions(v_x - dt * u_velocity, config.width)
+    v_prev_y = _clamp_world_positions(v_y - dt * v_velocity, config.height)
+    state.v_next[:, :] = sample_v_many(old_v, v_prev_x, v_prev_y, config)
 
     # next 버퍼에 완성된 새 속도장을 현재 상태로 복사한다.
     state.u[:, :] = state.u_next

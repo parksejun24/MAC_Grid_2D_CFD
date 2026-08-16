@@ -8,20 +8,21 @@ from .operators import compute_divergence
 from .state import FluidState
 
 
-def _apply_pressure_neumann(p: np.ndarray) -> None:
-    """압력에 Neumann 경계조건 `dp/dn = 0`을 적용한다.
+def _pressure_neighbor_count(shape: tuple[int, int]) -> np.ndarray:
+    """각 압력 셀이 실제로 맞닿은 이웃 셀 개수를 계산한다.
 
-    벽 바깥 방향으로 압력 변화가 없다고 보고, 경계 압력을 바로 안쪽 셀의
-    압력과 같게 복사한다. 닫힌 벽에서 압력 구배가 불필요한 법선 흐름을
-    만들지 않도록 하는 최소 경계 처리다.
+    닫힌 벽 바깥에는 실제 유체 셀이 없으므로 압력 Poisson 방정식에서
+    도메인 내부 이웃만 사용한다. 내부 셀은 이웃이 4개, 모서리가 아닌 경계 셀은
+    3개, 코너 셀은 2개다. 이렇게 경계 셀도 직접 풀어야 벽 근처 발산까지
+    압력 투영이 보정할 수 있다.
     """
-    # 왼쪽/오른쪽 경계 압력을 내부 이웃 값으로 복사한다.
-    p[:, 0] = p[:, 1]
-    p[:, -1] = p[:, -2]
-
-    # 아래/위 경계 압력을 내부 이웃 값으로 복사한다.
-    p[0, :] = p[1, :]
-    p[-1, :] = p[-2, :]
+    ny, nx = shape
+    count = np.full((ny, nx), 4.0, dtype=np.float64)
+    count[:, 0] -= 1.0
+    count[:, -1] -= 1.0
+    count[0, :] -= 1.0
+    count[-1, :] -= 1.0
+    return count
 
 
 def solve_pressure_jacobi(
@@ -48,17 +49,20 @@ def solve_pressure_jacobi(
     rhs = config.rho / dt * divergence
     h2 = config.h * config.h
 
+    neighbor_count = _pressure_neighbor_count(pressure.shape)
+
     for _ in range(count):
-        # 내부 셀에서 p_new = (좌+우+상+하 - h^2*rhs) / 4 를 계산한다.
-        # 경계 셀은 아래의 Neumann 경계조건으로 따로 채운다.
-        p_new[1:-1, 1:-1] = 0.25 * (
-            p_old[1:-1, 2:]
-            + p_old[1:-1, :-2]
-            + p_old[2:, 1:-1]
-            + p_old[:-2, 1:-1]
-            - h2 * rhs[1:-1, 1:-1]
-        )
-        _apply_pressure_neumann(p_new)
+        # 모든 셀의 실제 내부 이웃 압력 합을 만든다.
+        # 경계 바깥 ghost pressure를 복사하지 않고, 존재하는 유체 셀 이웃만 더한다.
+        neighbor_sum = np.zeros_like(pressure)
+        neighbor_sum[:, :-1] += p_old[:, 1:]
+        neighbor_sum[:, 1:] += p_old[:, :-1]
+        neighbor_sum[:-1, :] += p_old[1:, :]
+        neighbor_sum[1:, :] += p_old[:-1, :]
+
+        # 내부 셀은 4개 이웃 평균, 경계 셀은 2~3개 이웃 평균으로 Jacobi update를 한다.
+        # 이 finite-volume 형태는 벽 근처 셀의 발산도 압력 방정식에 직접 반영한다.
+        p_new[:, :] = (neighbor_sum - h2 * rhs) / neighbor_count
 
         # 배열 전체를 복사하지 않고 참조만 교환해 다음 반복의 old/new 역할을 바꾼다.
         p_old, p_new = p_new, p_old

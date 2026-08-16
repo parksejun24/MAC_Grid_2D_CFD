@@ -1,7 +1,15 @@
 import numpy as np
 
 from macfluid import SimConfig, advect_dye, advect_velocity, make_state
+from macfluid.advection import _clamp_world_positions
 from macfluid.operators import cell_centered_velocity
+
+
+def assert_no_penetration_boundaries(state):
+    assert np.allclose(state.u[:, 0], 0.0)
+    assert np.allclose(state.u[:, -1], 0.0)
+    assert np.allclose(state.v[0, :], 0.0)
+    assert np.allclose(state.v[-1, :], 0.0)
 
 
 def _dye_centroid(state, config):
@@ -54,6 +62,7 @@ def test_velocity_advection_dt_zero_preserves_interior():
     advect_velocity(state, config, dt=0.0)
     assert np.allclose(state.u[:, 1:-1], old_u[:, 1:-1])
     assert np.allclose(state.v[1:-1, :], old_v[1:-1, :])
+    assert_no_penetration_boundaries(state)
 
 
 def test_velocity_advection_rotation_or_taylor_green_sanity():
@@ -85,7 +94,10 @@ def test_velocity_advection_reapplies_boundaries():
     state.u.fill(1.0)
     state.v.fill(-1.0)
     advect_velocity(state, config, config.dt)
-    assert np.max(np.abs(state.u[:, 0])) <= 1e-14
-    assert np.max(np.abs(state.u[:, -1])) <= 1e-14
-    assert np.max(np.abs(state.v[0, :])) <= 1e-14
-    assert np.max(np.abs(state.v[-1, :])) <= 1e-14
+    assert_no_penetration_boundaries(state)
+
+
+def test_clamp_world_positions_limits_outside_coordinates():
+    values = np.array([-0.25, 0.25, 0.75, 1.25, 2.25])
+    clamped = _clamp_world_positions(values, upper=1.0)
+    assert np.allclose(clamped, np.array([0.0, 0.25, 0.75, 1.0, 1.0]))

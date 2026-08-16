@@ -149,6 +149,8 @@ def apply_boundaries(...):
 
 이는 최소 free-slip에 가까운 경계조건이다. 접선 방향 속도까지 0으로 만드는 no-slip은 아직 구현하지 않았다.
 
+현재 코드는 벽에서 속도를 반사시키지 않는다. 반사 조건은 시각적으로 “튕겨 나가는 느낌”을 만들 수 있지만, 이 프로젝트의 현재 목표는 우선 닫힌 용기 안에서 비압축성 조건을 안정적으로 만족하는 것이다. 그래서 벽의 역할은 법선 유량을 0으로 만들어 유체가 벽을 통과하지 못하게 하는 데 집중한다.
+
 경계조건은 다음 위치에서 반복 적용된다.
 
 ```text
@@ -271,6 +273,18 @@ div u = 0
 핵심 함수:
 
 ```python
+def _pressure_neighbor_count(shape: tuple[int, int]) -> np.ndarray:
+    # 닫힌 벽 바깥에는 유체 셀이 없으므로 실제 내부 이웃 개수만 센다.
+    # 내부 셀은 4개, 변 경계 셀은 3개, 코너 셀은 2개 이웃을 가진다.
+    ny, nx = shape
+    count = np.full((ny, nx), 4.0, dtype=np.float64)
+    count[:, 0] -= 1.0
+    count[:, -1] -= 1.0
+    count[0, :] -= 1.0
+    count[-1, :] -= 1.0
+    return count
+
+
 def solve_pressure_jacobi(
     pressure: np.ndarray,
     divergence: np.ndarray,
@@ -278,24 +292,31 @@ def solve_pressure_jacobi(
     dt: float,
     iterations: int | None = None,
 ) -> None:
+    # Jacobi 반복 횟수. 많을수록 발산을 더 줄이지만 계산 시간이 늘어난다.
+    count = config.pressure_iterations if iterations is None else iterations
+
+    # 매 투영마다 압력을 0에서 시작해 예측 가능한 보정장을 만든다.
+    p_old = np.zeros_like(pressure)
+    p_new = np.zeros_like(pressure)
+
     # rhs는 laplacian(p) = rho/dt * divergence의 우변이다.
     rhs = config.rho / dt * divergence
 
     # 정사각형 격자에서 h는 dx=dy를 뜻하며, h2는 h^2이다.
     h2 = config.h * config.h
+    neighbor_count = _pressure_neighbor_count(pressure.shape)
 
     for _ in range(count):
-        # 내부 셀의 새 압력은 네 이웃 압력 평균에서 발산 우변을 반영한 값이다.
-        p_new[1:-1, 1:-1] = 0.25 * (
-            p_old[1:-1, 2:]
-            + p_old[1:-1, :-2]
-            + p_old[2:, 1:-1]
-            + p_old[:-2, 1:-1]
-            - h2 * rhs[1:-1, 1:-1]
-        )
+        # 모든 셀의 실제 내부 이웃 압력 합을 만든다.
+        neighbor_sum = np.zeros_like(pressure)
+        neighbor_sum[:, :-1] += p_old[:, 1:]
+        neighbor_sum[:, 1:] += p_old[:, :-1]
+        neighbor_sum[:-1, :] += p_old[1:, :]
+        neighbor_sum[1:, :] += p_old[:-1, :]
 
-        # 경계에서는 dp/dn=0이 되도록 내부 이웃 압력을 복사한다.
-        _apply_pressure_neumann(p_new)
+        # 내부 셀은 4개 이웃 평균, 경계 셀은 2~3개 이웃 평균으로 압력을 갱신한다.
+        # 이 방식은 벽 근처 발산도 압력 방정식에 직접 반영한다.
+        p_new[:, :] = (neighbor_sum - h2 * rhs) / neighbor_count
 
         # 배열 복사 대신 참조 교환으로 다음 반복을 준비한다.
         p_old, p_new = p_new, p_old
@@ -336,25 +357,17 @@ laplacian(p) = rho / dt * divergence
 정사각 균일 격자에서 Jacobi 업데이트는 다음과 같다.
 
 ```text
-p[i,j] = 1/4 * (
-    p[i+1,j] + p[i-1,j] + p[i,j+1] + p[i,j-1]
-    - h^2 * rhs[i,j]
-)
+내부 셀:
+p = (p_right + p_left + p_top + p_bottom - h^2 * rhs) / 4
+
+변 경계 셀:
+p = (존재하는 내부 이웃 압력 합 - h^2 * rhs) / 3
+
+코너 셀:
+p = (존재하는 내부 이웃 압력 합 - h^2 * rhs) / 2
 ```
 
-`_apply_pressure_neumann()`은 압력의 법선 방향 미분이 0이 되도록 경계값을 복사한다.
-
-```python
-# 왼쪽/오른쪽 경계 압력은 내부 이웃과 같게 만들어 x 방향 압력 기울기를 0으로 둔다.
-p[:, 0] = p[:, 1]
-p[:, -1] = p[:, -2]
-
-# 아래/위 경계 압력은 내부 이웃과 같게 만들어 y 방향 압력 기울기를 0으로 둔다.
-p[0, :] = p[1, :]
-p[-1, :] = p[-2, :]
-```
-
-이는 닫힌 벽에서 압력이 경계 밖으로 별도 기울기를 만들지 않도록 하는 조건이다.
+현재 구현의 중요한 변화는 경계 압력을 단순히 내부 이웃으로 복사하지 않는다는 점이다. 벽 바깥에는 유체 셀이 없다고 보고, 압력 셀마다 실제로 존재하는 내부 이웃만 Poisson 방정식에 넣는다. 이 finite-volume식 처리는 벽 근처에서 생긴 발산까지 압력 투영이 직접 보정하게 해 준다.
 
 마지막의 평균 제거:
 
@@ -437,27 +450,30 @@ def advect_velocity(state: FluidState, config: SimConfig, dt: float) -> None:
     old_u = state.u.copy()
     old_v = state.v.copy()
 
-    # u 성분은 세로 면 중심에서 정의되므로 모든 u 면을 순회한다.
-    for j in range(config.ny):
-        for i in range(config.nx + 1):
-            x, y = u_face_center_xy(config, i, j)
+    # u 성분은 세로 면 중심에서 정의된다.
+    # meshgrid로 모든 u 면의 물리 좌표장을 한 번에 만든다.
+    u_xs = np.arange(config.nx + 1, dtype=np.float64) * config.dx
+    u_ys = (np.arange(config.ny, dtype=np.float64) + 0.5) * config.dy
+    u_x, u_y = np.meshgrid(u_xs, u_ys)
 
-            # 현재 u 면 위치의 전체 속도 벡터로 이전 위치를 역추적한다.
-            velocity = sample_velocity(old_u, old_v, x, y, config)
-            prev_x, prev_y = _clamp_world(config, x - dt * velocity[0], y - dt * velocity[1])
+    # 각 u 면 위치에서 전체 속도 벡터를 한 번에 샘플링한다.
+    u_velocity, v_velocity = sample_velocity_many(old_u, old_v, u_x, u_y, config)
 
-            # 이전 위치의 u 성분을 보간해 현재 u 면의 새 값으로 가져온다.
-            state.u_next[j, i] = sample_u(old_u, prev_x, prev_y, config)
+    # Semi-Lagrangian 역추적: 현재 면으로 온 유체가 이전 시간에 있던 위치를 찾는다.
+    u_prev_x = _clamp_world_positions(u_x - dt * u_velocity, config.width)
+    u_prev_y = _clamp_world_positions(u_y - dt * v_velocity, config.height)
 
-    # v 성분은 가로 면 중심에서 정의되므로 모든 v 면을 순회한다.
-    for j in range(config.ny + 1):
-        for i in range(config.nx):
-            x, y = v_face_center_xy(config, i, j)
-            velocity = sample_velocity(old_u, old_v, x, y, config)
-            prev_x, prev_y = _clamp_world(config, x - dt * velocity[0], y - dt * velocity[1])
+    # 이전 위치의 u 성분을 보간해 현재 u 면의 새 값으로 가져온다.
+    state.u_next[:, :] = sample_u_many(old_u, u_prev_x, u_prev_y, config)
 
-            # 이전 위치의 v 성분을 보간해 현재 v 면의 새 값으로 가져온다.
-            state.v_next[j, i] = sample_v(old_v, prev_x, prev_y, config)
+    # v 성분은 가로 면 중심에서 정의되므로 v 면 좌표장을 따로 만든다.
+    v_xs = (np.arange(config.nx, dtype=np.float64) + 0.5) * config.dx
+    v_ys = np.arange(config.ny + 1, dtype=np.float64) * config.dy
+    v_x, v_y = np.meshgrid(v_xs, v_ys)
+    u_velocity, v_velocity = sample_velocity_many(old_u, old_v, v_x, v_y, config)
+    v_prev_x = _clamp_world_positions(v_x - dt * u_velocity, config.width)
+    v_prev_y = _clamp_world_positions(v_y - dt * v_velocity, config.height)
+    state.v_next[:, :] = sample_v_many(old_v, v_prev_x, v_prev_y, config)
 
     # next 버퍼에 계산한 새 속도장을 현재 속도장으로 교체한다.
     state.u[:, :] = state.u_next
@@ -485,10 +501,12 @@ u_new(x) = u_old(x_prev)
 중요한 구현 포인트:
 
 1. `old_u`, `old_v`를 복사해서 읽기 전용 원본으로 사용한다.
-2. u face는 `u_face_center_xy()`에서 출발한다.
-3. v face는 `v_face_center_xy()`에서 출발한다.
-4. 역추적 위치에서 `sample_u()` 또는 `sample_v()`로 해당 성분만 다시 샘플링한다.
+2. u face 좌표장과 v face 좌표장을 각각 `np.meshgrid()`로 만든다.
+3. 모든 면 위치의 속도를 `sample_velocity_many()`로 한 번에 샘플링한다.
+4. 역추적 위치에서 `sample_u_many()` 또는 `sample_v_many()`로 해당 성분만 다시 샘플링한다.
 5. 마지막에 경계조건을 다시 적용한다.
+
+초기 구현은 이 과정을 Python 이중 반복문으로 처리했지만, 현재 구현은 NumPy 벡터화로 같은 수식을 배열 전체에 한 번에 적용한다. 물리 모델은 같고 실행 방식만 바뀐 것이다.
 
 이 방식은 안정적이지만 수치 확산이 있다. 즉 흐름이 시간이 지나며 조금씩 부드러워지고 에너지가 줄어드는 경향이 있다. 이후 고품질 개선에서는 RK2 backtrace, MacCormack, BFECC 등을 붙일 수 있다.
 
@@ -505,15 +523,20 @@ def advect_dye(state: FluidState, config: SimConfig, dt: float) -> None:
     old_u = state.u.copy()
     old_v = state.v.copy()
 
-    # 염료는 셀 중심에 있으므로 모든 셀 중심에서 역추적한다.
-    for j in range(config.ny):
-        for i in range(config.nx):
-            x, y = cell_center_xy(config, i, j)
-            velocity = sample_velocity(old_u, old_v, x, y, config)
-            prev_x, prev_y = _clamp_world(config, x - dt * velocity[0], y - dt * velocity[1])
+    # 염료는 셀 중심에 저장되므로 모든 셀 중심의 물리 좌표장을 만든다.
+    xs = (np.arange(config.nx, dtype=np.float64) + 0.5) * config.dx
+    ys = (np.arange(config.ny, dtype=np.float64) + 0.5) * config.dy
+    x, y = np.meshgrid(xs, ys)
 
-            # 이전 위치의 염료 농도를 현재 셀의 새 농도로 가져온다.
-            state.dye_next[j, i] = sample_scalar(old_dye, prev_x, prev_y, config)
+    # 각 현재 셀 중심에서 속도장을 샘플링한다.
+    velocity_u, velocity_v = sample_velocity_many(old_u, old_v, x, y, config)
+
+    # 현재 위치로 온 염료가 이전 시간에 있었을 위치를 역추적한다.
+    prev_x = _clamp_world_positions(x - dt * velocity_u, config.width)
+    prev_y = _clamp_world_positions(y - dt * velocity_v, config.height)
+
+    # 이전 위치의 염료 농도를 현재 셀의 새 농도로 가져온다.
+    state.dye_next[:, :] = sample_scalar_many(old_dye, prev_x, prev_y, config)
 
     # 염료 농도는 물리적으로 음수가 될 수 없으므로 0 이상으로 제한한다.
     state.dye[:, :] = np.maximum(state.dye_next, 0.0)
@@ -527,7 +550,7 @@ def advect_dye(state: FluidState, config: SimConfig, dt: float) -> None:
 dC/dt + u . grad C = 0
 ```
 
-구현은 속도 이류와 같은 Semi-Lagrangian 역추적을 사용한다. 다만 염료는 셀 중심에 있으므로 `cell_center_xy()`에서 출발하고, 샘플링은 `sample_scalar()`를 사용한다.
+구현은 속도 이류와 같은 Semi-Lagrangian 역추적을 사용한다. 다만 염료는 셀 중심에 있으므로 셀 중심 좌표장에서 출발하고, 샘플링은 `sample_scalar_many()`를 사용한다.
 
 마지막 줄:
 
@@ -562,21 +585,21 @@ def apply_mouse_force(
     # 3*radius 밖의 가우시안 영향은 매우 작으므로 계산하지 않는다.
     cutoff_sq = (3.0 * radius) ** 2
 
-    # u 면에는 x 방향 힘만 더한다.
-    for j in range(config.ny):
-        for i in range(config.nx + 1):
-            x, y = u_face_center_xy(config, i, j)
-            dist_sq = (x - pos[0]) ** 2 + (y - pos[1]) ** 2
-            if dist_sq <= cutoff_sq:
-                state.u[j, i] += strength * velocity[0] * _weight(dist_sq, radius) * dt
+    # u 면에는 마우스 속도의 x 성분만 더한다.
+    u_xs = np.arange(config.nx + 1, dtype=np.float64) * config.dx
+    u_ys = (np.arange(config.ny, dtype=np.float64) + 0.5) * config.dy
+    u_x, u_y = np.meshgrid(u_xs, u_ys)
+    u_dist_sq = (u_x - pos[0]) ** 2 + (u_y - pos[1]) ** 2
+    u_mask = u_dist_sq <= cutoff_sq
+    state.u[u_mask] += strength * velocity[0] * _weight_many(u_dist_sq[u_mask], radius) * dt
 
-    # v 면에는 y 방향 힘만 더한다.
-    for j in range(config.ny + 1):
-        for i in range(config.nx):
-            x, y = v_face_center_xy(config, i, j)
-            dist_sq = (x - pos[0]) ** 2 + (y - pos[1]) ** 2
-            if dist_sq <= cutoff_sq:
-                state.v[j, i] += strength * velocity[1] * _weight(dist_sq, radius) * dt
+    # v 면에는 마우스 속도의 y 성분만 더한다.
+    v_xs = (np.arange(config.nx, dtype=np.float64) + 0.5) * config.dx
+    v_ys = np.arange(config.ny + 1, dtype=np.float64) * config.dy
+    v_x, v_y = np.meshgrid(v_xs, v_ys)
+    v_dist_sq = (v_x - pos[0]) ** 2 + (v_y - pos[1]) ** 2
+    v_mask = v_dist_sq <= cutoff_sq
+    state.v[v_mask] += strength * velocity[1] * _weight_many(v_dist_sq[v_mask], radius) * dt
 
     # 외력 이후 벽을 통과하는 속도가 남지 않도록 경계조건을 적용한다.
     apply_boundaries(state, config)
@@ -592,14 +615,14 @@ u_new = u_old + dt * f
 힘은 마우스 위치 주변에 Gaussian weight로 분포된다.
 
 ```python
-def _weight(distance_sq: float, radius: float) -> float:
-    # distance_sq가 커질수록 0에 가까워지는 가우시안 감쇠 함수다.
-    return float(np.exp(-distance_sq / (2.0 * radius * radius)))
+def _weight_many(distance_sq: np.ndarray, radius: float) -> np.ndarray:
+    # distance_sq가 커질수록 0에 가까워지는 가우시안 감쇠 함수를 배열 전체에 적용한다.
+    return np.exp(-distance_sq / (2.0 * radius * radius))
 ```
 
 즉 마우스 중심에서 가장 강하고, 멀어질수록 부드럽게 약해진다. cutoff는 `3 * radius`로 두어 멀리 떨어진 격자까지 불필요하게 계산하지 않는다.
 
-`_clamped_mouse_velocity()`는 너무 큰 마우스 속도 입력으로 수치적으로 비정상적인 폭발이 생기는 것을 막는다.
+`_clamped_mouse_velocity()`는 너무 큰 마우스 속도 입력으로 수치적으로 비정상적인 폭발이 생기는 것을 막는다. 현재 코드는 `u_mask`, `v_mask`로 영향 반경 안의 면만 골라 NumPy 배열 연산으로 더하므로, 예전 Python 루프보다 인터랙티브 속도가 훨씬 빠르다.
 
 ## 11. 마우스 염료 주입
 
@@ -629,13 +652,18 @@ def inject_mouse_dye(
     j_min = max(0, int(np.floor((pos[1] - 3.0 * radius) / config.dy - 0.5)))
     j_max = min(config.ny - 1, int(np.ceil((pos[1] + 3.0 * radius) / config.dy - 0.5)))
 
-    # 좁힌 인덱스 범위 안에서 실제 반경 안에 있는 셀에만 염료를 더한다.
-    for j in range(j_min, j_max + 1):
-        for i in range(i_min, i_max + 1):
-            x, y = cell_center_xy(config, i, j)
-            dist_sq = (x - pos[0]) ** 2 + (y - pos[1]) ** 2
-            if dist_sq <= cutoff_sq:
-                state.dye[j, i] += rate * rgb * _weight(dist_sq, radius) * dt
+    # 좁힌 인덱스 범위의 셀 중심 좌표장을 만든다.
+    xs = (np.arange(i_min, i_max + 1, dtype=np.float64) + 0.5) * config.dx
+    ys = (np.arange(j_min, j_max + 1, dtype=np.float64) + 0.5) * config.dy
+    x, y = np.meshgrid(xs, ys)
+
+    # 실제 영향 반경 안의 셀에만 RGB 염료 source를 더한다.
+    dist_sq = (x - pos[0]) ** 2 + (y - pos[1]) ** 2
+    mask = dist_sq <= cutoff_sq
+    weights = _weight_many(dist_sq, radius)
+    state.dye[j_min : j_max + 1, i_min : i_max + 1] += (
+        rate * weights[:, :, None] * mask[:, :, None] * rgb[None, None, :] * dt
+    )
 
     # 농도 값을 0~max_dye_value로 제한해 렌더링 포화와 수치 폭주를 막는다.
     np.clip(state.dye, 0.0, config.max_dye_value, out=state.dye)
@@ -649,7 +677,7 @@ dC/dt + u . grad C = S
 
 여기서 `S`가 마우스 위치 주변의 Gaussian source다.
 
-속도 힘과 달리 염료는 셀 중심 scalar이므로 cell index 범위만 계산해서 주변 셀만 순회한다. 마지막의 `np.clip()`은 색 값이 과도하게 커지는 것을 막는다.
+속도 힘과 달리 염료는 셀 중심 scalar이므로 먼저 cell index 범위를 좁힌다. 그 다음 좁은 영역 안에서 좌표장, 거리장, 마스크, 가중치를 한 번에 계산한다. 마지막의 `np.clip()`은 색 값이 과도하게 커지는 것을 막는다.
 
 ## 12. 렌더링
 

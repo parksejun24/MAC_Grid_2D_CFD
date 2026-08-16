@@ -6,7 +6,6 @@ import numpy as np
 
 from .boundaries import apply_boundaries
 from .config import SimConfig
-from .grid import cell_center_xy, u_face_center_xy, v_face_center_xy
 from .state import FluidState
 
 
@@ -37,9 +36,9 @@ def _clamped_mouse_velocity(config: SimConfig, mouse_velocity: np.ndarray) -> np
     return velocity
 
 
-def _weight(distance_sq: float, radius: float) -> float:
-    """마우스 중심에서 멀어질수록 약해지는 가우시안 가중치."""
-    return float(np.exp(-distance_sq / (2.0 * radius * radius)))
+def _weight_many(distance_sq: np.ndarray, radius: float) -> np.ndarray:
+    """여러 위치의 가우시안 가중치를 한 번에 계산한다."""
+    return np.exp(-distance_sq / (2.0 * radius * radius))
 
 
 def apply_mouse_force(
@@ -63,20 +62,20 @@ def apply_mouse_force(
     cutoff_sq = (3.0 * radius) ** 2
 
     # u 배열은 x 방향 속도이므로 마우스 속도의 x 성분만 더한다.
-    for j in range(config.ny):
-        for i in range(config.nx + 1):
-            x, y = u_face_center_xy(config, i, j)
-            dist_sq = (x - pos[0]) ** 2 + (y - pos[1]) ** 2
-            if dist_sq <= cutoff_sq:
-                state.u[j, i] += strength * velocity[0] * _weight(dist_sq, radius) * dt
+    u_xs = np.arange(config.nx + 1, dtype=np.float64) * config.dx
+    u_ys = (np.arange(config.ny, dtype=np.float64) + 0.5) * config.dy
+    u_x, u_y = np.meshgrid(u_xs, u_ys)
+    u_dist_sq = (u_x - pos[0]) ** 2 + (u_y - pos[1]) ** 2
+    u_mask = u_dist_sq <= cutoff_sq
+    state.u[u_mask] += strength * velocity[0] * _weight_many(u_dist_sq[u_mask], radius) * dt
 
     # v 배열은 y 방향 속도이므로 마우스 속도의 y 성분만 더한다.
-    for j in range(config.ny + 1):
-        for i in range(config.nx):
-            x, y = v_face_center_xy(config, i, j)
-            dist_sq = (x - pos[0]) ** 2 + (y - pos[1]) ** 2
-            if dist_sq <= cutoff_sq:
-                state.v[j, i] += strength * velocity[1] * _weight(dist_sq, radius) * dt
+    v_xs = (np.arange(config.nx, dtype=np.float64) + 0.5) * config.dx
+    v_ys = np.arange(config.ny + 1, dtype=np.float64) * config.dy
+    v_x, v_y = np.meshgrid(v_xs, v_ys)
+    v_dist_sq = (v_x - pos[0]) ** 2 + (v_y - pos[1]) ** 2
+    v_mask = v_dist_sq <= cutoff_sq
+    state.v[v_mask] += strength * velocity[1] * _weight_many(v_dist_sq[v_mask], radius) * dt
 
     # 외력이 벽을 통과하는 속도를 만들 수 있으므로 즉시 경계조건을 적용한다.
     apply_boundaries(state, config)
@@ -105,12 +104,15 @@ def inject_mouse_dye(
     j_min = max(0, int(np.floor((pos[1] - 3.0 * radius) / config.dy - 0.5)))
     j_max = min(config.ny - 1, int(np.ceil((pos[1] + 3.0 * radius) / config.dy - 0.5)))
 
-    for j in range(j_min, j_max + 1):
-        for i in range(i_min, i_max + 1):
-            x, y = cell_center_xy(config, i, j)
-            dist_sq = (x - pos[0]) ** 2 + (y - pos[1]) ** 2
-            if dist_sq <= cutoff_sq:
-                state.dye[j, i] += rate * rgb * _weight(dist_sq, radius) * dt
+    xs = (np.arange(i_min, i_max + 1, dtype=np.float64) + 0.5) * config.dx
+    ys = (np.arange(j_min, j_max + 1, dtype=np.float64) + 0.5) * config.dy
+    x, y = np.meshgrid(xs, ys)
+    dist_sq = (x - pos[0]) ** 2 + (y - pos[1]) ** 2
+    mask = dist_sq <= cutoff_sq
+    weights = _weight_many(dist_sq, radius)
+    state.dye[j_min : j_max + 1, i_min : i_max + 1] += (
+        rate * weights[:, :, None] * mask[:, :, None] * rgb[None, None, :] * dt
+    )
 
     # 렌더링 포화와 수치 폭주를 막기 위해 염료 농도를 제한한다.
     np.clip(state.dye, 0.0, config.max_dye_value, out=state.dye)

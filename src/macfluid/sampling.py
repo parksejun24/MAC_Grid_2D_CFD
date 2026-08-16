@@ -40,6 +40,42 @@ def bilinear_sample_grid(field: np.ndarray, gx: float, gy: float) -> np.ndarray:
     )
 
 
+def bilinear_sample_grid_many(field: np.ndarray, gx: np.ndarray, gy: np.ndarray) -> np.ndarray:
+    """여러 격자 좌표를 한 번에 bilinear interpolation으로 샘플링한다.
+
+    `bilinear_sample_grid()`와 같은 보간식을 쓰지만, `gx`와 `gy`가 배열이다.
+    Python 반복문 대신 NumPy가 전체 격자를 C 레벨에서 처리하므로 인터랙티브 실행 속도가
+    크게 좋아진다. field가 RGB 염료처럼 마지막 채널 축을 가져도 그대로 보간된다.
+    """
+    ny, nx = field.shape[:2]
+    gx_clamped = np.clip(gx, 0.0, max(nx - 1.0, 0.0))
+    gy_clamped = np.clip(gy, 0.0, max(ny - 1.0, 0.0))
+
+    i0 = np.floor(gx_clamped).astype(np.intp)
+    j0 = np.floor(gy_clamped).astype(np.intp)
+    i1 = np.minimum(i0 + 1, nx - 1)
+    j1 = np.minimum(j0 + 1, ny - 1)
+
+    tx = gx_clamped - i0
+    ty = gy_clamped - j0
+
+    a = field[j0, i0]
+    b = field[j0, i1]
+    c = field[j1, i0]
+    d = field[j1, i1]
+
+    if field.ndim > 2:
+        tx = tx[..., None]
+        ty = ty[..., None]
+
+    return (
+        (1.0 - tx) * (1.0 - ty) * a
+        + tx * (1.0 - ty) * b
+        + (1.0 - tx) * ty * c
+        + tx * ty * d
+    )
+
+
 def sample_scalar(field: np.ndarray, x: float, y: float, config: SimConfig) -> np.ndarray:
     """셀 중심에 저장된 스칼라장/염료장을 물리 좌표 `(x, y)`에서 샘플링한다."""
     # 셀 중심은 x=(i+0.5)dx, y=(j+0.5)dy이므로 배열 좌표로 바꿀 때 0.5를 뺀다.
@@ -56,12 +92,33 @@ def sample_u(u: np.ndarray, x: float, y: float, config: SimConfig) -> float:
     return float(bilinear_sample_grid(u, gx, gy))
 
 
+def sample_scalar_many(field: np.ndarray, x: np.ndarray, y: np.ndarray, config: SimConfig) -> np.ndarray:
+    """셀 중심 스칼라장/염료장을 여러 물리 좌표에서 한 번에 샘플링한다."""
+    gx = x / config.dx - 0.5
+    gy = y / config.dy - 0.5
+    return bilinear_sample_grid_many(field, gx, gy)
+
+
+def sample_u_many(u: np.ndarray, x: np.ndarray, y: np.ndarray, config: SimConfig) -> np.ndarray:
+    """x 방향 속도 u를 여러 물리 좌표에서 한 번에 샘플링한다."""
+    gx = x / config.dx
+    gy = y / config.dy - 0.5
+    return bilinear_sample_grid_many(u, gx, gy)
+
+
 def sample_v(v: np.ndarray, x: float, y: float, config: SimConfig) -> float:
     """물리 좌표 `(x, y)`에서 y 방향 속도 성분 v를 샘플링한다."""
     # v는 x=(i+0.5)*dx, y=j*dy 위치에 있으므로 y에는 0.5 오프셋이 없다.
     gx = x / config.dx - 0.5
     gy = y / config.dy
     return float(bilinear_sample_grid(v, gx, gy))
+
+
+def sample_v_many(v: np.ndarray, x: np.ndarray, y: np.ndarray, config: SimConfig) -> np.ndarray:
+    """y 방향 속도 v를 여러 물리 좌표에서 한 번에 샘플링한다."""
+    gx = x / config.dx - 0.5
+    gy = y / config.dy
+    return bilinear_sample_grid_many(v, gx, gy)
 
 
 def sample_velocity(
@@ -73,3 +130,14 @@ def sample_velocity(
 ) -> np.ndarray:
     """물리 좌표에서 전체 2D 속도 벡터 `[u, v]`를 샘플링한다."""
     return np.array([sample_u(u, x, y, config), sample_v(v, x, y, config)])
+
+
+def sample_velocity_many(
+    u: np.ndarray,
+    v: np.ndarray,
+    x: np.ndarray,
+    y: np.ndarray,
+    config: SimConfig,
+) -> tuple[np.ndarray, np.ndarray]:
+    """여러 물리 좌표에서 전체 2D 속도 성분 `(u, v)`를 한 번에 샘플링한다."""
+    return sample_u_many(u, x, y, config), sample_v_many(v, x, y, config)
