@@ -4,78 +4,106 @@ import numpy as np
 
 from .boundaries import apply_boundaries
 from .config import SimConfig
-from .sampling import sample_scalar_many, sample_u_many, sample_v_many, sample_velocity_many
+from .sampling import (
+    bilinear_sample_grid_many,
+    bilinear_sample_grid_many_with_bounds,
+    sample_velocity_many,
+)
 from .state import FluidState
 
 
 def _clamp_world_positions(values: np.ndarray, upper: float) -> np.ndarray:
-    """역추적한 물리 좌표가 시뮬레이션 영역 밖으로 나가지 않게 제한한다.
-
-    이 프로젝트는 우선 비압축성 MAC solver 검증을 목표로 하므로, 벽에서 튕기는
-    시각 효과보다 닫힌 용기의 no-penetration 조건을 일관되게 유지한다.
-    """
+    """역추적 좌표를 닫힌 물리 영역 안으로 제한한다."""
     return np.clip(values, 0.0, upper)
 
 
-def advect_dye(state: FluidState, config: SimConfig, dt: float) -> None:
-    """Semi-Lagrangian 방식으로 염료를 속도장에 따라 이동시킨다.
+def _outside_domain(x: np.ndarray, y: np.ndarray, config: SimConfig) -> np.ndarray:
+    return (x < 0.0) | (x > config.width) | (y < 0.0) | (y > config.height)
 
-    각 현재 셀 중심에서 속도를 샘플링한 뒤, `x_prev = x - dt * velocity`로
-    한 스텝 전 위치를 역추적한다. 새 염료값은 그 이전 위치에 있던 염료값을
-    보간해서 가져온다.
-    """
-    # old_* 복사본을 사용해야 이번 루프에서 갱신한 새 값이 다른 셀 계산에 섞이지 않는다.
-    old_dye = state.dye.copy()
-    old_u = state.u.copy()
-    old_v = state.v.copy()
 
-    # 염료는 셀 중심에 있으므로 모든 셀 중심의 물리 좌표장을 만든다.
-    xs = (np.arange(config.nx, dtype=np.float64) + 0.5) * config.dx
-    ys = (np.arange(config.ny, dtype=np.float64) + 0.5) * config.dy
+def _trace_rk2(
+    u: np.ndarray,
+    v: np.ndarray,
+    x: np.ndarray,
+    y: np.ndarray,
+    config: SimConfig,
+    dt: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """이류 직전의 속도장으로 중점 역추적하고 벽에서 잘린 경로를 표시한다."""
+    velocity_u, velocity_v = sample_velocity_many(u, v, x, y, config)
+    mid_x = x - 0.5 * dt * velocity_u
+    mid_y = y - 0.5 * dt * velocity_v
+    hits_wall = _outside_domain(mid_x, mid_y, config)
+
+    mid_u, mid_v = sample_velocity_many(
+        u,
+        v,
+        _clamp_world_positions(mid_x, config.width),
+        _clamp_world_positions(mid_y, config.height),
+        config,
+    )
+    departure_x = x - dt * mid_u
+    departure_y = y - dt * mid_v
+    hits_wall |= _outside_domain(departure_x, departure_y, config)
+    return (
+        _clamp_world_positions(departure_x, config.width),
+        _clamp_world_positions(departure_y, config.height),
+        hits_wall,
+    )
+
+
+def _advect_maccormack(
+    field: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    config: SimConfig,
+    dt: float,
+    offset_x: float,
+    offset_y: float,
+) -> np.ndarray:
+    """고정된 운반 속도로 왕복 이류한 뒤 출발점의 격자값 범위로 보정한다."""
+    ny, nx = field.shape[:2]
+    xs = (np.arange(nx, dtype=np.float64) + offset_x) * config.dx
+    ys = (np.arange(ny, dtype=np.float64) + offset_y) * config.dy
     x, y = np.meshgrid(xs, ys)
 
-    # 각 현재 셀 중심에서 속도장을 샘플링한다.
-    velocity_u, velocity_v = sample_velocity_many(old_u, old_v, x, y, config)
+    departure_x, departure_y, hits_wall = _trace_rk2(u, v, x, y, config, dt)
+    predicted, lower, upper = bilinear_sample_grid_many_with_bounds(
+        field, departure_x / config.dx - offset_x, departure_y / config.dy - offset_y
+    )
 
-    # 현재 위치로 도착한 유체 입자가 이전 시각에 있었을 위치장을 한 번에 찾는다.
-    prev_x = _clamp_world_positions(x - dt * velocity_u, config.width)
-    prev_y = _clamp_world_positions(y - dt * velocity_v, config.height)
-    state.dye_next[:, :] = sample_scalar_many(old_dye, prev_x, prev_y, config)
+    # 같은 속도장으로 시간 부호만 뒤집어 예측값을 원래 시각의 격자로 되돌린다.
+    reverse_x, reverse_y, reverse_hits_wall = _trace_rk2(u, v, x, y, config, -dt)
+    reversed_field = bilinear_sample_grid_many(
+        predicted, reverse_x / config.dx - offset_x, reverse_y / config.dy - offset_y
+    )
+    corrected = predicted + 0.5 * (field - reversed_field)
+    limited = np.clip(corrected, lower, upper)
 
-    # 음수 염료 농도는 물리적으로 의미가 없으므로 0 이상으로 제한한다.
+    # 벽에서 잘린 경로는 왕복 오차 추정이 깨지므로 예측값을 사용한다.
+    use_prediction = hits_wall | reverse_hits_wall
+    if field.ndim == 3:
+        use_prediction = use_prediction[..., None]
+    return np.where(use_prediction, predicted, limited)
+
+
+def advect_dye(state: FluidState, config: SimConfig, dt: float) -> None:
+    """셀 중심의 RGB 염료를 RK2와 제한된 MacCormack 방식으로 이류한다."""
+    state.dye_next[:, :] = _advect_maccormack(
+        state.dye, state.u, state.v, config, dt, offset_x=0.5, offset_y=0.5
+    )
     state.dye[:, :] = np.maximum(state.dye_next, 0.0)
 
 
 def advect_velocity(state: FluidState, config: SimConfig, dt: float) -> None:
-    """Semi-Lagrangian 방식으로 속도장 자체를 이류시킨다.
-
-    속도도 유체와 함께 운반되는 물리량이다. u와 v는 서로 다른 MAC 면 위치에
-    저장되어 있으므로 각 성분의 저장 위치에서 따로 역추적하고 샘플링한다.
-    """
-    old_u = state.u.copy()
-    old_v = state.v.copy()
-
-    # u 성분은 세로 면 중심에서 정의된다. 각 u 면마다 이전 위치의 u 값을 가져온다.
-    u_xs = np.arange(config.nx + 1, dtype=np.float64) * config.dx
-    u_ys = (np.arange(config.ny, dtype=np.float64) + 0.5) * config.dy
-    u_x, u_y = np.meshgrid(u_xs, u_ys)
-    u_velocity, v_velocity = sample_velocity_many(old_u, old_v, u_x, u_y, config)
-    u_prev_x = _clamp_world_positions(u_x - dt * u_velocity, config.width)
-    u_prev_y = _clamp_world_positions(u_y - dt * v_velocity, config.height)
-    state.u_next[:, :] = sample_u_many(old_u, u_prev_x, u_prev_y, config)
-
-    # v 성분은 가로 면 중심에서 정의된다. 각 v 면마다 이전 위치의 v 값을 가져온다.
-    v_xs = (np.arange(config.nx, dtype=np.float64) + 0.5) * config.dx
-    v_ys = np.arange(config.ny + 1, dtype=np.float64) * config.dy
-    v_x, v_y = np.meshgrid(v_xs, v_ys)
-    u_velocity, v_velocity = sample_velocity_many(old_u, old_v, v_x, v_y, config)
-    v_prev_x = _clamp_world_positions(v_x - dt * u_velocity, config.width)
-    v_prev_y = _clamp_world_positions(v_y - dt * v_velocity, config.height)
-    state.v_next[:, :] = sample_v_many(old_v, v_prev_x, v_prev_y, config)
-
-    # next 버퍼에 완성된 새 속도장을 현재 상태로 복사한다.
+    """각 MAC 면의 속도를 RK2와 제한된 MacCormack 방식으로 이류한다."""
+    # 두 성분 계산이 끝날 때까지 현재 속도장을 읽기 전용으로 쓴다.
+    state.u_next[:, :] = _advect_maccormack(
+        state.u, state.u, state.v, config, dt, offset_x=0.0, offset_y=0.5
+    )
+    state.v_next[:, :] = _advect_maccormack(
+        state.v, state.u, state.v, config, dt, offset_x=0.5, offset_y=0.0
+    )
     state.u[:, :] = state.u_next
     state.v[:, :] = state.v_next
-
-    # 이류 보간 때문에 벽 속도가 조금 생길 수 있으므로 마지막에 경계조건을 다시 적용한다.
     apply_boundaries(state, config)

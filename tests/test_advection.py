@@ -1,7 +1,7 @@
 import numpy as np
 
 from macfluid import SimConfig, advect_dye, advect_velocity, make_state
-from macfluid.advection import _clamp_world_positions
+from macfluid.advection import _clamp_world_positions, _trace_rk2
 from macfluid.operators import cell_centered_velocity
 
 
@@ -101,3 +101,58 @@ def test_clamp_world_positions_limits_outside_coordinates():
     values = np.array([-0.25, 0.25, 0.75, 1.25, 2.25])
     clamped = _clamp_world_positions(values, upper=1.0)
     assert np.allclose(clamped, np.array([0.0, 0.25, 0.75, 1.0, 1.0]))
+
+
+def test_rk2_trace_on_solid_body_rotation():
+    config = SimConfig(nx=16, ny=16)
+    state = make_state(config)
+    # dx/dt = -(y - 0.5), dy/dt = x - 0.5. The exact path is a circle.
+    state.u[:] = -((np.arange(config.ny) + 0.5) * config.dy - 0.5)[:, None]
+    state.v[:] = (np.arange(config.nx) + 0.5) * config.dx - 0.5
+    offset = np.array([0.25, 0.0])
+    x, y = (0.5 + offset)[:, None]
+
+    errors = []
+    for dt in (0.2, 0.1, -0.2):
+        traced_x, traced_y, hits_wall = _trace_rk2(state.u, state.v, x, y, config, dt)
+        traced = np.array([traced_x.item(), traced_y.item()])
+        expected_midpoint_result = 0.5 + 0.25 * np.array([1.0 - dt**2 / 2.0, -dt])
+        np.testing.assert_allclose(traced, expected_midpoint_result, atol=1e-14, rtol=0)
+        assert not np.any(hits_wall)
+        exact = 0.5 + 0.25 * np.array([np.cos(dt), -np.sin(dt)])
+        errors.append(np.linalg.norm(traced - exact))
+    # Halving dt should reduce the one-step trajectory error by about 2**3.
+    assert errors[0] > 7 * errors[1]
+
+
+def test_maccormack_corrects_a_half_cell_shift_and_limits_each_rgb_channel():
+    config = SimConfig(nx=8, ny=8)
+    state = make_state(config)
+    dt = 0.25
+    state.u.fill(0.5 * config.dx / dt)
+    state.dye[:, :3] = [0.0, 1.0, 0.25]
+    state.dye[:, 3:] = [1.0, 0.0, 0.25]
+
+    advect_dye(state, config, dt)
+
+    # The unlimited correction at column 2 would produce [-0.125, 1.125, 0.25].
+    # Both donor cells there have the same RGB value, so the limiter restores it.
+    np.testing.assert_allclose(state.dye[4, 2], [0.0, 1.0, 0.25])
+    # At column 3, the correction sharpens the [0.5, 0.5, 0.25] predictor.
+    np.testing.assert_allclose(state.dye[4, 3], [0.625, 0.375, 0.25])
+    assert np.all((state.dye >= 0.0) & (state.dye <= 1.0))
+
+
+def test_wall_clipped_reverse_trace_keeps_predictor():
+    config = SimConfig(nx=8, ny=8)
+    state = make_state(config)
+    dt = 0.23
+    state.u.fill(1.0)
+    xs = (np.arange(config.nx) + 0.5) * config.dx
+    state.dye[:, :, 0] = xs
+
+    advect_dye(state, config, dt)
+
+    # The forward pass samples an interior point. The reverse pass would exit
+    # the right wall, so its error estimate must not change the predictor.
+    np.testing.assert_allclose(state.dye[:, -1, 0], xs[-1] - dt)

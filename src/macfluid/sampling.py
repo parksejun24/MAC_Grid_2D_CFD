@@ -47,6 +47,24 @@ def bilinear_sample_grid_many(field: np.ndarray, gx: np.ndarray, gy: np.ndarray)
     Python 반복문 대신 NumPy가 전체 격자를 C 레벨에서 처리하므로 인터랙티브 실행 속도가
     크게 좋아진다. field가 RGB 염료처럼 마지막 채널 축을 가져도 그대로 보간된다.
     """
+    samples, tx, ty = _bilinear_stencil_many(field, gx, gy)
+    return _blend_bilinear(samples, tx, ty)
+
+
+def bilinear_sample_grid_many_with_bounds(
+    field: np.ndarray, gx: np.ndarray, gy: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """보간값과 출발점 스텐실의 최솟값/최댓값을 반환한다."""
+    samples, tx, ty = _bilinear_stencil_many(field, gx, gy)
+    a, b, c, d = samples
+    lower = np.minimum(np.minimum(a, b), np.minimum(c, d))
+    upper = np.maximum(np.maximum(a, b), np.maximum(c, d))
+    return _blend_bilinear(samples, tx, ty), lower, upper
+
+
+def _bilinear_stencil_many(
+    field: np.ndarray, gx: np.ndarray, gy: np.ndarray
+) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], np.ndarray, np.ndarray]:
     ny, nx = field.shape[:2]
     gx_clamped = np.clip(gx, 0.0, max(nx - 1.0, 0.0))
     gy_clamped = np.clip(gy, 0.0, max(ny - 1.0, 0.0))
@@ -68,6 +86,15 @@ def bilinear_sample_grid_many(field: np.ndarray, gx: np.ndarray, gy: np.ndarray)
         tx = tx[..., None]
         ty = ty[..., None]
 
+    return (a, b, c, d), tx, ty
+
+
+def _blend_bilinear(
+    samples: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    tx: np.ndarray,
+    ty: np.ndarray,
+) -> np.ndarray:
+    a, b, c, d = samples
     return (
         (1.0 - tx) * (1.0 - ty) * a
         + tx * (1.0 - ty) * b
@@ -92,7 +119,9 @@ def sample_u(u: np.ndarray, x: float, y: float, config: SimConfig) -> float:
     return float(bilinear_sample_grid(u, gx, gy))
 
 
-def sample_scalar_many(field: np.ndarray, x: np.ndarray, y: np.ndarray, config: SimConfig) -> np.ndarray:
+def sample_scalar_many(
+    field: np.ndarray, x: np.ndarray, y: np.ndarray, config: SimConfig
+) -> np.ndarray:
     """셀 중심 스칼라장/염료장을 여러 물리 좌표에서 한 번에 샘플링한다."""
     gx = x / config.dx - 0.5
     gy = y / config.dy - 0.5
